@@ -50,7 +50,9 @@ export type UseChatOptions<UI_MESSAGE extends UIMessage> = (
 ) & {
   /**
    * Custom throttle wait in ms for the chat messages and data updates.
-   * Default is undefined, which disables throttling.
+   * Defaults to 50ms. Providers that stream very small chunks would
+   * otherwise trigger a re-render for every chunk. Set to 0 to disable
+   * throttling.
    */
   throttle?: number;
 
@@ -198,7 +200,7 @@ export function useChat<UI_MESSAGE extends UIMessage = UIMessage>({
   resume = false,
   ...options
 }: UseChatOptions<UI_MESSAGE> = {}): UseChatHelpers<UI_MESSAGE> {
-  const throttleWaitMs = throttle ?? experimental_throttle;
+  const throttleWaitMs = throttle ?? experimental_throttle ?? 50;
   const automaticResumeRegistration = useRef({});
   // the Chat instance is created once and not recreated when options change,
   // so it would normally keep the callbacks/transport from the first render forever

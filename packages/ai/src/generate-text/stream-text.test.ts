@@ -7222,6 +7222,147 @@ describe('streamText', () => {
     });
   });
 
+  describe('stream cancellation propagation', () => {
+    function createContinuousModel(stats: {
+      enqueued: number;
+      cancelled: boolean;
+    }) {
+      return new MockLanguageModelV4({
+        doStream: async () => {
+          let interval: ReturnType<typeof setInterval> | undefined;
+          let count = 0;
+          return {
+            stream: new ReadableStream<LanguageModelV4StreamPart>({
+              start(controller) {
+                controller.enqueue({ type: 'stream-start', warnings: [] });
+                controller.enqueue({ type: 'text-start', id: 'text-1' });
+                interval = setInterval(() => {
+                  if (count++ >= 1000) {
+                    clearInterval(interval);
+                    controller.enqueue({ type: 'text-end', id: 'text-1' });
+                    controller.enqueue({
+                      type: 'finish',
+                      finishReason: { unified: 'stop', raw: 'stop' },
+                      usage: testUsage,
+                    });
+                    controller.close();
+                    return;
+                  }
+                  stats.enqueued++;
+                  controller.enqueue({
+                    type: 'text-delta',
+                    id: 'text-1',
+                    delta: 'x',
+                  });
+                }, 1);
+              },
+              cancel() {
+                stats.cancelled = true;
+                if (interval != null) {
+                  clearInterval(interval);
+                }
+              },
+            }),
+          };
+        },
+      });
+    }
+
+    it('should stop the upstream model stream when the fullStream consumer cancels', async () => {
+      const stats = { enqueued: 0, cancelled: false };
+      const result = streamText({
+        model: createContinuousModel(stats),
+        prompt: 'test-input',
+        onError: () => {},
+      });
+
+      const reader = result.fullStream.getReader();
+      for (let i = 0; i < 5; i++) {
+        await reader.read();
+      }
+      await reader.cancel();
+
+      const enqueuedAtCancel = stats.enqueued;
+      await delay(50);
+
+      expect(stats.cancelled).toBe(true);
+      expect(stats.enqueued).toBeLessThanOrEqual(enqueuedAtCancel + 2);
+    });
+
+    it('should stop the upstream model stream when the toUIMessageStream consumer cancels', async () => {
+      const stats = { enqueued: 0, cancelled: false };
+      const result = streamText({
+        model: createContinuousModel(stats),
+        prompt: 'test-input',
+        onError: () => {},
+      });
+
+      const reader = result.toUIMessageStream().getReader();
+      for (let i = 0; i < 5; i++) {
+        await reader.read();
+      }
+      await reader.cancel();
+
+      const enqueuedAtCancel = stats.enqueued;
+      await delay(50);
+
+      expect(stats.cancelled).toBe(true);
+      expect(stats.enqueued).toBeLessThanOrEqual(enqueuedAtCancel + 2);
+    });
+
+    it('should keep the upstream model stream running while another consumer is active', async () => {
+      const stats = { enqueued: 0, cancelled: false };
+      const result = streamText({
+        model: createContinuousModel(stats),
+        prompt: 'test-input',
+        onError: () => {},
+      });
+
+      const firstReader = result.fullStream.getReader();
+      const secondReader = result.textStream.getReader();
+
+      for (let i = 0; i < 5; i++) {
+        await firstReader.read();
+      }
+      await firstReader.cancel();
+
+      // the second consumer keeps the pipeline alive:
+      for (let i = 0; i < 5; i++) {
+        await secondReader.read();
+      }
+
+      expect(stats.cancelled).toBe(false);
+
+      await secondReader.cancel();
+      await delay(50);
+      expect(stats.cancelled).toBe(true);
+    });
+
+    it('should reject the result promises when the last consumer cancels', async () => {
+      const stats = { enqueued: 0, cancelled: false };
+      const result = streamText({
+        model: createContinuousModel(stats),
+        prompt: 'test-input',
+        onError: () => {},
+      });
+
+      const reader = result.fullStream.getReader();
+      for (let i = 0; i < 5; i++) {
+        await reader.read();
+      }
+      await reader.cancel();
+
+      // wait for the cancellation to propagate upstream before accessing
+      // the result promises (accessing them starts an auto-consumer):
+      await delay(50);
+      expect(stats.cancelled).toBe(true);
+
+      await expect(result.totalUsage).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    });
+  });
+
   describe('result.toUIMessageStreamResponse', () => {
     it('should create a Response with a data stream', async () => {
       const result = streamText({

@@ -1403,6 +1403,7 @@ class DefaultStreamTextResult<
 
   private readonly retention: StreamTextRetention;
   private streamClaimed = false;
+  private openConsumerCount = 0;
 
   constructor({
     retention,
@@ -3982,7 +3983,87 @@ class DefaultStreamTextResult<
     }
     const [stream1, stream2] = this.baseStream.tee();
     this.baseStream = stream2;
-    return stream1;
+
+    // Propagate consumer-initiated cancellation upstream. Native tee
+    // semantics cancel the source once all branches are cancelled, but the
+    // retained branch is never cancelled on its own, so a cancelled consumer
+    // would leave the upstream model stream running (and accruing usage).
+    // When the handed-out branch is cancelled by the consumer (no reason or
+    // an abort reason) and no newer consumer has teed off the retained
+    // branch in the meantime, cancel the retained sibling as well. Once the
+    // last open consumer branch is cancelled, the result promises are
+    // settled with the cancel reason.
+    //
+    // Cancellation that originates from a downstream error (the cancel
+    // reason is that error) must not tear down the pipeline: the source
+    // keeps running so the result promises settle from the pipeline itself.
+    const isConsumerInitiatedCancel = (reason: unknown) =>
+      reason == null || isAbortError(reason);
+
+    const retainedBranch = stream2;
+    const cancelRetainedBranch = async (reason: unknown) => {
+      if (this.baseStream !== retainedBranch) {
+        return;
+      }
+
+      try {
+        await this.baseStream.cancel(reason);
+      } catch {
+        // the source may already be closed or errored
+      }
+    };
+
+    this.openConsumerCount++;
+    const onBranchCancelled = (reason: unknown) => {
+      this.openConsumerCount--;
+      if (this.openConsumerCount === 0 && isConsumerInitiatedCancel(reason)) {
+        this.rejectResultPromises(
+          reason ?? new DOMException('The stream was cancelled.', 'AbortError'),
+        );
+      }
+    };
+
+    const reader = stream1.getReader();
+    return new ReadableStream<
+      EnrichedStreamPart<TOOLS, InferPartialOutput<OUTPUT>>
+    >({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            reader.releaseLock();
+            controller.close();
+          } else {
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          reader.releaseLock();
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        // Start the branch cancel without awaiting it: a tee branch's cancel
+        // settles only once the source is cancelled, which requires all
+        // branches (including the retained one) to be cancelled first.
+        const branchCancel = reader
+          .cancel(reason)
+          .catch(() => {})
+          .finally(() => {
+            try {
+              reader.releaseLock();
+            } catch {
+              // the lock may already be released
+            }
+          });
+
+        if (isConsumerInitiatedCancel(reason)) {
+          await cancelRetainedBranch(reason);
+        }
+        await branchCancel;
+
+        onBranchCancelled(reason);
+      },
+    });
   }
 
   get textStream(): AsyncIterableStream<string> {
